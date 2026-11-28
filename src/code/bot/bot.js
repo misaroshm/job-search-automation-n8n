@@ -9,12 +9,13 @@
 
 const BTN = { NEW: '🔎 Шукати нові', INBOX: '📬 Нерозібрані', LIST: '📋 Активні', TODAY: '🗓 Сьогодні', STATS: '📊 Статистика', INSIGHTS: '🧠 Аналіз відмов' };
 const MAX_CARDS = Number($env.MAX_CARDS || 15);
+const PAGE = 12; // vacancies per /list page
 
 const HELP = [
   'Що я вмію:',
   '/new — пошукати нові вакансії на DOU і Djinni',
   '/inbox — знайдені, які ти ще не розібрала',
-  '/list — активні вакансії, натисни, щоб змінити етап',
+  '/list — активні вакансії: картка, етап, «Неактуально»',
   '/all — усі вакансії',
   '/today — що на сьогодні, що прострочено і що зависло',
   '/stats — статистика відгуків',
@@ -89,7 +90,7 @@ function handleMessage(text) {
     out.push(tg('setMyCommands', { commands: [
       { command: 'new', description: 'Пошукати нові вакансії' },
       { command: 'inbox', description: 'Знайдені, але ще не розібрані' },
-      { command: 'list', description: 'Активні вакансії, змінити етап' },
+      { command: 'list', description: 'Активні вакансії: картка й етап' },
       { command: 'all', description: 'Усі вакансії' },
       { command: 'today', description: 'Що на сьогодні' },
       { command: 'stats', description: 'Статистика відгуків' },
@@ -102,8 +103,8 @@ function handleMessage(text) {
     } }));
     return;
   }
-  if (/^\/list/.test(t) || text === BTN.LIST) return sendList(false);
-  if (/^\/all/.test(t)) return sendList(true);
+  if (/^\/list/.test(t) || text === BTN.LIST) return sendList(false, 0);
+  if (/^\/all/.test(t)) return sendList(true, 0);
   if (/^\/inbox/.test(t) || text === BTN.INBOX) return sendInbox();
   if (/^\/stats/.test(t) || text === BTN.STATS) return sendStats();
   if (/^\/today/.test(t) || text === BTN.TODAY) { out.push({ json: { kind: 'runDigest' } }); return; }
@@ -121,14 +122,51 @@ function handleMessage(text) {
   say('Не зрозумів 🙃\n\n' + HELP);
 }
 
-function sendList(all) {
-  const rows = main.filter((r) => r[COL.COMPANY] && (all || !isClosed(r[COL.STAGE])));
+// Active (or all) vacancies, 12 per page: ones in progress first, then the wish list.
+// Tapping one opens its card. From a callback the list message is edited in place.
+function sendList(all, page, inPlace) {
+  const rank = (r) => (r[COL.STAGE] === 'Хочу відгукнутись' ? 1 : isClosed(r[COL.STAGE]) ? 2 : 0);
+  const rows = main.filter((r) => r[COL.COMPANY] && (all || !isClosed(r[COL.STAGE])))
+    .map((r, i) => [r, i]).sort((a, b) => rank(a[0]) - rank(b[0]) || a[1] - b[1]).map((x) => x[0]);
   if (!rows.length) return say(all ? 'Таблиця порожня.' : 'Активних вакансій немає. /all покаже всі.');
-  say((all ? 'Усі вакансії.' : 'Активні вакансії.') + ' Натисни, щоб змінити етап:',
-    rows.slice(0, 90).map((r) => [{
-      text: short(`${r[COL.COMPANY]} · ${r[COL.POSITION]}`, 38) + ' | ' + (r[COL.STAGE] || '—'),
-      callback_data: 'v:' + rowKey(r),
-    }]));
+  const pages = Math.ceil(rows.length / PAGE);
+  const p = Math.min(Math.max(Number(page) || 0, 0), pages - 1);
+  const kb = rows.slice(p * PAGE, (p + 1) * PAGE).map((r) => [{
+    text: short(`${r[COL.COMPANY]} · ${r[COL.POSITION]}`, 34) + ' | ' + (r[COL.STAGE] || '—'),
+    callback_data: 'v:' + rowKey(r),
+  }]);
+  const flag = all ? 1 : 0;
+  if (pages > 1) {
+    kb.push([
+      ...(p > 0 ? [{ text: '◀ Назад', callback_data: `l:${flag}:${p - 1}` }] : []),
+      ...(p < pages - 1 ? [{ text: 'Далі ▶', callback_data: `l:${flag}:${p + 1}` }] : []),
+    ]);
+  }
+  const text = `${all ? 'Усі вакансії' : 'Активні вакансії'}: ${rows.length}` +
+    (pages > 1 ? ` (сторінка ${p + 1} з ${pages})` : '') + '\nНатисни, щоб відкрити картку:';
+  return inPlace ? edit(text, kb) : say(text, kb);
+}
+
+function cardText(r) {
+  const line = (icon, label, v) => (v ? `\n${icon} ${label}${esc(v)}` : '');
+  const place = [r[COL.FORMAT], r[COL.LOCATION], r[COL.SALARY]].filter(Boolean).join(' · ');
+  const next = [r[COL.NEXT], r[COL.NEXT_DATE] ? `(до ${r[COL.NEXT_DATE]})` : ''].filter(Boolean).join(' ');
+  const notes = String(r[COL.NOTES] || '').replace(/\s+/g, ' ').trim();
+  return title(r) +
+    `\n📌 Етап: <b>${esc(r[COL.STAGE] || '—')}</b>` + (r[COL.STAGE_DATE] ? ` (з ${esc(r[COL.STAGE_DATE])})` : '') +
+    line('📨', 'Відгук: ', r[COL.APPLIED]) +
+    line('📍', '', place) +
+    line('⭐', 'Пріоритет: ', r[COL.PRIORITY]) +
+    line('➡️', 'Наступний крок: ', next) +
+    line('❌', 'Причина відмови: ', r[COL.REASON]) +
+    line('📝', '', short(notes, 300));
+}
+
+function cardKeyboard(r, key) {
+  const kb = [[{ text: '🔄 Змінити етап', callback_data: 'e:' + key }]];
+  if (!isClosed(r[COL.STAGE])) kb[0].push({ text: '🚫 Неактуально', callback_data: `s:${key}:${STAGES.indexOf(NOT_RELEVANT)}` });
+  if (/^https?:\/\//i.test(String(r[COL.LINK] || ''))) kb.push([{ text: '🔗 Відкрити вакансію', url: String(r[COL.LINK]) }]);
+  return kb;
 }
 
 function sendInbox() {
@@ -154,7 +192,7 @@ function sendStats() {
   const rows = main.filter((r) => r[COL.COMPANY]);
   const count = {};
   for (const r of rows) count[r[COL.STAGE] || '—'] = (count[r[COL.STAGE] || '—'] || 0) + 1;
-  const applied = rows.filter((r) => r[COL.STAGE] && r[COL.STAGE] !== 'Хочу відгукнутись').length;
+  const applied = rows.filter((r) => r[COL.STAGE] && r[COL.STAGE] !== 'Хочу відгукнутись' && r[COL.STAGE] !== NOT_RELEVANT).length;
   const silent = (count['Відгукнулась'] || 0) + (count['Немає відповіді'] || 0);
   const answered = applied - silent;
   const reasons = {};
@@ -178,7 +216,7 @@ function addLink(url) {
   const existing = main.find((r) => urlKey(r[COL.LINK]) === urlKey(url));
   if (existing) {
     return say(`Ця вакансія вже є: ${title(existing)} (${esc(existing[COL.STAGE] || '—')})`,
-      [[{ text: 'Змінити етап', callback_data: 'v:' + rowKey(existing) }]]);
+      [[{ text: '📇 Картка', callback_data: 'v:' + rowKey(existing) }]]);
   }
   out.push({ json: { kind: 'fetchPage', url, row_number: nextFreeRow() } });
 }
@@ -217,14 +255,20 @@ function handleCallback(data) {
     out.push({ json: { kind: 'updInbox', row_number: r.row_number, [IN.STATUS]: 'Додано' } });
     hist(row[COL.COMPANY], row[COL.POSITION], '', 'Хочу відгукнутись (з Telegram)');
     return edit('✅ Додано в таблицю: ' + t + (row[COL.COMPANY] === '(уточнити)' ? '\nКомпанію впиши в таблиці вручну.' : ''),
-      [[{ text: 'Змінити етап', callback_data: 'v:' + rowKey(row) }]]);
+      [[{ text: '📇 Картка', callback_data: 'v:' + rowKey(row) }]]);
   }
+
+  if (type === 'l') return sendList(key === '1', idx, true);
 
   const r = findMain(key);
   if (!r) return edit('Таблиця змінилась, поки ти тут була. Натисни /list ще раз.');
   const current = r[COL.STAGE] || '—';
 
-  if (type === 'v') {
+  // v: open the card as a new message; c: show it again in place
+  if (type === 'v') return say(cardText(r), cardKeyboard(r, key));
+  if (type === 'c') return edit(cardText(r), cardKeyboard(r, key));
+
+  if (type === 'e') {
     const kb = [];
     for (let i = 0; i < STAGES.length; i += 2) {
       kb.push([i, i + 1].filter((j) => j < STAGES.length).map((j) => ({
@@ -232,14 +276,15 @@ function handleCallback(data) {
         callback_data: `s:${key}:${j}`,
       })));
     }
-    return say(`${title(r)}\nЗараз: ${esc(current)}\n\nОбери новий етап:`, kb);
+    kb.push([{ text: '⬅ Назад до картки', callback_data: 'c:' + key }]);
+    return edit(`${title(r)}\nЗараз: ${esc(current)}\n\nОбери новий етап:`, kb);
   }
 
   if (type === 's') {
     const stage = STAGES[idx];
     if (!stage) return;
     const upd = { kind: 'updMain', row_number: r.row_number, [COL.STAGE]: stage, [COL.STAGE_DATE]: today };
-    if (!r[COL.APPLIED] && stage !== 'Хочу відгукнутись') upd[COL.APPLIED] = today;
+    if (!r[COL.APPLIED] && stage !== 'Хочу відгукнутись' && stage !== NOT_RELEVANT) upd[COL.APPLIED] = today;
     if (!r[COL.PRIORITY]) upd[COL.PRIORITY] = 'Середній';
     out.push({ json: upd });
     hist(r[COL.COMPANY], r[COL.POSITION], current, stage + ' (з Telegram)');
@@ -247,7 +292,7 @@ function handleCallback(data) {
       return edit(`${title(r)}\n${esc(current)} → <b>Відмова</b>\n\nЯка причина?`,
         REASONS.map((x, j) => [{ text: x, callback_data: `r:${key}:${j}` }]));
     }
-    return edit(`✅ ${title(r)}\n${esc(current)} → <b>${esc(stage)}</b>`);
+    return edit(`✅ ${title(r)}\n${esc(current)} → <b>${esc(stage)}</b>`, [[{ text: 'Картка', callback_data: 'c:' + key }]]);
   }
 
   if (type === 'r') {

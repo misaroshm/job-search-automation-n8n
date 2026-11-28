@@ -75,6 +75,6 @@ function addPage(req, html) {
     sendText(`➕ Додано: <b>${esc(row[COL.COMPANY])}</b> — ${esc(row[COL.POSITION])}` +
       (extra ? '\n' + esc(extra) : '') +
       (ok && info.company ? '' : '\nЧастину полів не вдалось витягнути, доповни в таблиці.'),
-      { reply_markup: { inline_keyboard: [[{ text: 'Змінити етап', callback_data: 'v:' + rowKey(row) }]] } }),
+      { reply_markup: { inline_keyboard: [[{ text: '📇 Картка', callback_data: 'v:' + rowKey(row) }]] } }),
   ];
 }
