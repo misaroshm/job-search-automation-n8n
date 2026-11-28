@@ -201,11 +201,22 @@ test('bot: /list shows only active vacancies with stage buttons', async () => {
   assert.ok(!labels.some((l) => l.startsWith('Paystream')), 'closed ones hidden');
 });
 
-test('bot: changing a stage writes the sheet, history and edits the message', async () => {
+test('bot: a vacancy opens as a card; changing a stage writes the sheet, history and edits the message', async () => {
   const [m] = await runCode('bot/bot.js', { nodes: botNodes(message('/list')) });
-  const webby = m.payload.reply_markup.inline_keyboard.find((r) => r[0].text.startsWith('Pixelforge'))[0];
-  const menu = await runCode('bot/bot.js', { nodes: botNodes(callback(webby.callback_data)) });
-  const stageBtn = menu[1].payload.reply_markup.inline_keyboard.flat().find((b) => b.text === 'Відгукнулась');
+  const pixel = m.payload.reply_markup.inline_keyboard.find((r) => r[0].text.startsWith('Pixelforge'))[0];
+  const [, card] = await runCode('bot/bot.js', { nodes: botNodes(callback(pixel.callback_data)) });
+  assert.match(card.payload.text, /Pixelforge.*Project Manager Assistant/s);
+  assert.match(card.payload.text, /Етап: <b>Хочу відгукнутись<\/b> \(з 06\.11\.2026\)/);
+  const buttons = card.payload.reply_markup.inline_keyboard.flat();
+  assert.deepStrictEqual(buttons.map((b) => b.text), ['🔄 Змінити етап', '🚫 Неактуально', '🔗 Відкрити вакансію']);
+  assert.strictEqual(buttons[2].url, 'https://jobs.dou.ua/companies/pixelforge/vacancies/444/');
+
+  const [, menu] = await runCode('bot/bot.js', { nodes: botNodes(callback(buttons[0].callback_data)) });
+  assert.strictEqual(menu.method, 'editMessageText');
+  const flat = menu.payload.reply_markup.inline_keyboard.flat();
+  assert.ok(flat.some((b) => b.text === 'Неактуально'));
+  assert.ok(flat.some((b) => b.callback_data.startsWith('c:')), 'back to the card');
+  const stageBtn = flat.find((b) => b.text === 'Відгукнулась');
   const out = await runCode('bot/bot.js', { nodes: botNodes(callback(stageBtn.callback_data)) });
   const upd = out.find((x) => x.kind === 'updMain');
   assert.strictEqual(upd.row_number, 5);
@@ -213,6 +224,37 @@ test('bot: changing a stage writes the sheet, history and edits the message', as
   assert.match(upd['Дата відгуку'], /^\d{4}-\d{2}-\d{2}$/, 'application date filled when empty');
   assert.ok(out.find((x) => x.kind === 'hist'));
   assert.strictEqual(out.find((x) => x.kind === 'tg' && x.method === 'editMessageText').payload.message_id, 11);
+});
+
+test('bot: "Неактуально" closes a vacancy without an application date and hides it from /list', async () => {
+  const [m] = await runCode('bot/bot.js', { nodes: botNodes(message('/list')) });
+  const pixel = m.payload.reply_markup.inline_keyboard.find((r) => r[0].text.startsWith('Pixelforge'))[0];
+  const [, card] = await runCode('bot/bot.js', { nodes: botNodes(callback(pixel.callback_data)) });
+  const btn = card.payload.reply_markup.inline_keyboard.flat().find((b) => b.text === '🚫 Неактуально');
+  const out = await runCode('bot/bot.js', { nodes: botNodes(callback(btn.callback_data)) });
+  const upd = out.find((x) => x.kind === 'updMain');
+  assert.strictEqual(upd['Етап'], 'Неактуально');
+  assert.ok(!('Дата відгуку' in upd), 'not counted as an application');
+  const main = MAIN.map((r) => (r.row_number === 5 ? Object.assign({}, r, { 'Етап': 'Неактуально' }) : r));
+  const [list] = await runCode('bot/bot.js', { nodes: Object.assign(botNodes(message('/list')), { 'Вакансії: прочитати': main }) });
+  assert.ok(!list.payload.reply_markup.inline_keyboard.some((r) => r[0].text.startsWith('Pixelforge')));
+  const [stats] = await runCode('bot/bot.js', { nodes: Object.assign(botNodes(message('/stats')), { 'Вакансії: прочитати': main }) });
+  assert.match(stats.payload.text, /Відгукнулась: 4/);
+});
+
+test('bot: long lists are split into pages of 12', async () => {
+  const many = Array.from({ length: 30 }, (_, i) => ({ row_number: i + 2, 'Компанія': 'Co' + i, 'Позиція': 'Trainee', 'Посилання': 'https://x.com/' + i, 'Етап': i % 3 ? 'Хочу відгукнутись' : 'Відгукнулась' }));
+  const nodes = (u) => Object.assign(botNodes(u), { 'Вакансії: прочитати': many });
+  const [first] = await runCode('bot/bot.js', { nodes: nodes(message('/list')) });
+  const kb = first.payload.reply_markup.inline_keyboard;
+  assert.match(first.payload.text, /Активні вакансії: 30 \(сторінка 1 з 3\)/);
+  assert.strictEqual(kb.length, 13, '12 vacancies + navigation');
+  assert.match(kb[0][0].text, /Відгукнулась$/, 'ones in progress come first');
+  const next = kb[12].find((b) => b.text.startsWith('Далі'));
+  const [, page2] = await runCode('bot/bot.js', { nodes: nodes(callback(next.callback_data)) });
+  assert.strictEqual(page2.method, 'editMessageText');
+  assert.match(page2.payload.text, /сторінка 2 з 3/);
+  assert.deepStrictEqual(page2.payload.reply_markup.inline_keyboard[12].map((b) => b.text), ['◀ Назад', 'Далі ▶']);
 });
 
 test('bot: rejection asks for a reason and stores it', async () => {
