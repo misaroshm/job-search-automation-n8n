@@ -10,6 +10,7 @@
 const BTN = { NEW: '🔎 Шукати нові', INBOX: '📬 Нерозібрані', LIST: '📋 Активні', TODAY: '🗓 Сьогодні', STATS: '📊 Статистика', INSIGHTS: '🧠 Аналіз відмов' };
 const MAX_CARDS = Number($env.MAX_CARDS || 15);
 const PAGE = 12; // vacancies per /list page
+const LIST_TITLE = ['Активні вакансії', 'Усі вакансії', 'Закриті вакансії'];
 // The "send the feedback" prompt carries the row key ("#fb:<key>"), so a reply to it
 // tells the bot where to save the text without any memory between runs
 const FEEDBACK_TAG = /#fb:([0-9a-z]+)/;
@@ -20,6 +21,7 @@ const HELP = [
   '/inbox — знайдені, які ти ще не розібрала',
   '/list — активні вакансії: картка, етап, «Неактуально»',
   '/all — усі вакансії',
+  '/closed — закриті: відмови, «Неактуально»; там теж можна змінити етап чи додати відгук',
   '/today — що на сьогодні, що прострочено і що зависло',
   '/stats — статистика відгуків',
   '/insights — AI-аналіз текстів відмов',
@@ -100,6 +102,7 @@ function handleMessage(text) {
       { command: 'inbox', description: 'Знайдені, але ще не розібрані' },
       { command: 'list', description: 'Активні вакансії: картка й етап' },
       { command: 'all', description: 'Усі вакансії' },
+      { command: 'closed', description: 'Закриті: відмови, неактуальні' },
       { command: 'today', description: 'Що на сьогодні' },
       { command: 'stats', description: 'Статистика відгуків' },
       { command: 'insights', description: 'AI-аналіз відмов' },
@@ -111,8 +114,9 @@ function handleMessage(text) {
     } }));
     return;
   }
-  if (/^\/list/.test(t) || text === BTN.LIST) return sendList(false, 0);
-  if (/^\/all/.test(t)) return sendList(true, 0);
+  if (/^\/list/.test(t) || text === BTN.LIST) return sendList(0, 0);
+  if (/^\/all/.test(t)) return sendList(1, 0);
+  if (/^\/closed/.test(t)) return sendList(2, 0);
   if (/^\/inbox/.test(t) || text === BTN.INBOX) return sendInbox();
   if (/^\/stats/.test(t) || text === BTN.STATS) return sendStats();
   if (/^\/today/.test(t) || text === BTN.TODAY) { out.push({ json: { kind: 'runDigest' } }); return; }
@@ -132,25 +136,37 @@ function handleMessage(text) {
 
 // Active (or all) vacancies, 12 per page: ones in progress first, then the wish list.
 // Tapping one opens its card. From a callback the list message is edited in place.
-function sendList(all, page, inPlace) {
-  const rank = (r) => (r[COL.STAGE] === 'Хочу відгукнутись' ? 1 : isClosed(r[COL.STAGE]) ? 2 : 0);
-  const rows = main.filter((r) => r[COL.COMPANY] && (all || !isClosed(r[COL.STAGE])))
+// List modes: 0 = active, 1 = all, 2 = closed (rejections, "Неактуально" ...).
+// 12 per page, ones in progress first. Tapping one opens its card, so closed
+// vacancies can still get a new stage or the recruiter's letter.
+function sendList(mode, page, inPlace) {
+  mode = Number(mode) || 0;
+  const closed = (r) => isClosed(r[COL.STAGE]);
+  const fits = (r) => (mode === 1 ? true : mode === 2 ? closed(r) : !closed(r));
+  const rank = (r) => (r[COL.STAGE] === 'Хочу відгукнутись' ? 1 : closed(r) ? 2 : 0);
+  const withCompany = main.filter((r) => r[COL.COMPANY]);
+  const rows = withCompany.filter(fits)
     .map((r, i) => [r, i]).sort((a, b) => rank(a[0]) - rank(b[0]) || a[1] - b[1]).map((x) => x[0]);
-  if (!rows.length) return say(all ? 'Таблиця порожня.' : 'Активних вакансій немає. /all покаже всі.');
+  const closedCount = withCompany.filter(closed).length;
+  const toClosed = mode !== 2 && closedCount ? [{ text: `🗂 Закриті (${closedCount})`, callback_data: 'l:2:0' }] : [];
+  if (!rows.length) {
+    const text = mode === 2 ? 'Закритих вакансій немає.' : mode === 1 ? 'Таблиця порожня.' : 'Активних вакансій немає.';
+    return inPlace ? edit(text, toClosed.length ? [toClosed] : undefined) : say(text, toClosed.length ? [toClosed] : undefined);
+  }
   const pages = Math.ceil(rows.length / PAGE);
   const p = Math.min(Math.max(Number(page) || 0, 0), pages - 1);
   const kb = rows.slice(p * PAGE, (p + 1) * PAGE).map((r) => [{
     text: short(`${r[COL.COMPANY]} · ${r[COL.POSITION]}`, 34) + ' | ' + (r[COL.STAGE] || '—'),
     callback_data: 'v:' + rowKey(r),
   }]);
-  const flag = all ? 1 : 0;
-  if (pages > 1) {
-    kb.push([
-      ...(p > 0 ? [{ text: '◀ Назад', callback_data: `l:${flag}:${p - 1}` }] : []),
-      ...(p < pages - 1 ? [{ text: 'Далі ▶', callback_data: `l:${flag}:${p + 1}` }] : []),
-    ]);
-  }
-  const text = `${all ? 'Усі вакансії' : 'Активні вакансії'}: ${rows.length}` +
+  const nav = [
+    ...(p > 0 ? [{ text: '◀ Назад', callback_data: `l:${mode}:${p - 1}` }] : []),
+    ...(p < pages - 1 ? [{ text: 'Далі ▶', callback_data: `l:${mode}:${p + 1}` }] : []),
+  ];
+  if (nav.length) kb.push(nav);
+  if (toClosed.length) kb.push(toClosed);
+  if (mode === 2) kb.push([{ text: '📋 Активні', callback_data: 'l:0:0' }]);
+  const text = `${LIST_TITLE[mode]}: ${rows.length}` +
     (pages > 1 ? ` (сторінка ${p + 1} з ${pages})` : '') + '\nНатисни, щоб відкрити картку:';
   return inPlace ? edit(text, kb) : say(text, kb);
 }
@@ -296,7 +312,7 @@ function handleCallback(data) {
       [[{ text: '📇 Картка', callback_data: 'v:' + rowKey(row) }]]);
   }
 
-  if (type === 'l') return sendList(key === '1', idx, true);
+  if (type === 'l') return sendList(key, idx, true);
 
   const r = findMain(key);
   if (!r) return edit('Таблиця змінилась, поки ти тут була. Натисни /list ще раз.');
@@ -329,7 +345,7 @@ function handleCallback(data) {
     hist(r[COL.COMPANY], r[COL.POSITION], current, stage + ' (з Telegram)');
     if (stage === 'Відмова') {
       return edit(`${title(r)}\n${esc(current)} → <b>Відмова</b>\n\nЯка причина?`,
-        REASONS.map((x, j) => [{ text: x, callback_data: `r:${key}:${j}` }]));
+        REASONS.map((x, j) => [{ text: x, callback_data: `r:${key}:${j}` }]).concat([[{ text: 'Пропустити', callback_data: 'c:' + key }]]));
     }
     return edit(`✅ ${title(r)}\n${esc(current)} → <b>${esc(stage)}</b>`, [[{ text: 'Картка', callback_data: 'c:' + key }]]);
   }
@@ -338,6 +354,9 @@ function handleCallback(data) {
     const reason = REASONS[idx];
     if (!reason) return;
     out.push({ json: { kind: 'updMain', row_number: r.row_number, [COL.REASON]: reason } });
-    return edit(`✅ ${title(r)}\n<b>Відмова</b>, причина: ${esc(reason)}\n\nЯкщо є текст відмови, встав його в "Нотатки", і AI його розбере.`);
+    return edit(`✅ ${title(r)}\n<b>Відмова</b>, причина: ${esc(reason)}\n\nЯкщо рекрутер написав лист, додай його, і AI його розбере.`, [
+      [{ text: '✉️ Додати відгук рекрутера', callback_data: 'f:' + key }],
+      [{ text: '📇 Картка', callback_data: 'c:' + key }],
+    ]);
   }
 }

@@ -279,6 +279,31 @@ test('bot: recruiter feedback is saved from a reply to the prompt', async () => 
   assert.match(out2.find((x) => x.kind === 'tg').payload.text, /AI розбере/);
 });
 
+test('bot: closed vacancies stay reachable: /closed, a button under /list, feedback after a rejection', async () => {
+  const [list] = await runCode('bot/bot.js', { nodes: botNodes(message('/list')) });
+  const toClosed = list.payload.reply_markup.inline_keyboard.flat().find((b) => b.text.startsWith('🗂 Закриті'));
+  assert.strictEqual(toClosed.text, '🗂 Закриті (2)');
+  const [, closed] = await runCode('bot/bot.js', { nodes: botNodes(callback(toClosed.callback_data)) });
+  assert.strictEqual(closed.method, 'editMessageText');
+  const names = closed.payload.reply_markup.inline_keyboard.map((r) => r[0].text);
+  assert.ok(names[0].startsWith('Paystream') && names[1].startsWith('Gearbox'));
+  const [cmd] = await runCode('bot/bot.js', { nodes: botNodes(message('/closed')) });
+  assert.match(cmd.payload.text, /Закриті вакансії: 2/);
+
+  // A closed card still offers a stage change and the recruiter's letter
+  const [, card] = await runCode('bot/bot.js', { nodes: botNodes(callback(closed.payload.reply_markup.inline_keyboard[0][0].callback_data)) });
+  const texts = card.payload.reply_markup.inline_keyboard.flat().map((b) => b.text);
+  assert.ok(texts.includes('🔄 Змінити етап') && texts.includes('✉️ Відгук рекрутера'));
+
+  // After picking a rejection reason the message offers to add the letter
+  const key = list.payload.reply_markup.inline_keyboard.find((r) => r[0].text.startsWith('Byte'))[0].callback_data.split(':')[1];
+  const [, ask] = await runCode('bot/bot.js', { nodes: botNodes(callback(`s:${key}:8`)) }).then((o) => o.filter((x) => x.kind === 'tg'));
+  assert.ok(ask.payload.reply_markup.inline_keyboard.flat().some((b) => b.text === 'Пропустити'));
+  const done = await runCode('bot/bot.js', { nodes: botNodes(callback(`r:${key}:2`)) });
+  const btns = done.find((x) => x.method === 'editMessageText').payload.reply_markup.inline_keyboard.flat();
+  assert.deepStrictEqual(btns.map((b) => b.callback_data), ['f:' + key, 'c:' + key]);
+});
+
 test('bot: long lists are split into pages of 12', async () => {
   const many = Array.from({ length: 30 }, (_, i) => ({ row_number: i + 2, 'Компанія': 'Co' + i, 'Позиція': 'Trainee', 'Посилання': 'https://x.com/' + i, 'Етап': i % 3 ? 'Хочу відгукнутись' : 'Відгукнулась' }));
   const nodes = (u) => Object.assign(botNodes(u), { 'Вакансії: прочитати': many });
