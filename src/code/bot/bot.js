@@ -10,6 +10,9 @@
 const BTN = { NEW: '🔎 Шукати нові', INBOX: '📬 Нерозібрані', LIST: '📋 Активні', TODAY: '🗓 Сьогодні', STATS: '📊 Статистика', INSIGHTS: '🧠 Аналіз відмов' };
 const MAX_CARDS = Number($env.MAX_CARDS || 15);
 const PAGE = 12; // vacancies per /list page
+// The "send the feedback" prompt carries the row key ("#fb:<key>"), so a reply to it
+// tells the bot where to save the text without any memory between runs
+const FEEDBACK_TAG = /#fb:([0-9a-z]+)/;
 
 const HELP = [
   'Що я вмію:',
@@ -20,6 +23,7 @@ const HELP = [
   '/today — що на сьогодні, що прострочено і що зависло',
   '/stats — статистика відгуків',
   '/insights — AI-аналіз текстів відмов',
+  'У картці вакансії є «✉️ Відгук рекрутера»: встав лист прямо сюди, і я збережу його в таблицю.',
   'Або просто надішли посилання на вакансію, і я додам її в таблицю.',
 ].join('\n');
 
@@ -85,6 +89,10 @@ function nextFreeRow() {
 function handleMessage(text) {
   const t = text.toLowerCase();
   const url = text.match(/https?:\/\/\S+/);
+
+  // A reply to "send the recruiter's feedback": checked first, a letter may contain links
+  const asked = msg.reply_to_message && String(msg.reply_to_message.text || '').match(FEEDBACK_TAG);
+  if (asked) return text ? saveFeedback(asked[1], text) : say('Надішли відгук текстом, будь ласка.');
 
   if (/^\/(start|help)/.test(t)) {
     out.push(tg('setMyCommands', { commands: [
@@ -165,8 +173,38 @@ function cardText(r) {
 function cardKeyboard(r, key) {
   const kb = [[{ text: '🔄 Змінити етап', callback_data: 'e:' + key }]];
   if (!isClosed(r[COL.STAGE])) kb[0].push({ text: '🚫 Неактуально', callback_data: `s:${key}:${STAGES.indexOf(NOT_RELEVANT)}` });
+  kb.push([{ text: '✉️ Відгук рекрутера', callback_data: 'f:' + key }]);
   if (/^https?:\/\//i.test(String(r[COL.LINK] || ''))) kb.push([{ text: '🔗 Відкрити вакансію', url: String(r[COL.LINK]) }]);
   return kb;
+}
+
+// Recruiter feedback is sent as a reply to the bot's prompt (FEEDBACK_TAG at the top).
+function askFeedback(r, key) {
+  out.push(sendText(`✉️ ${title(r)}\n\nНадішли текст відгуку від рекрутера <b>у відповідь на це повідомлення</b>. ` +
+    'Можна вставити лист повністю.\n\n<code>#fb:' + key + '</code>', {
+    reply_markup: { force_reply: true, input_field_placeholder: 'Текст відгуку…' },
+  }));
+}
+
+function saveFeedback(key, text) {
+  const r = findMain(key);
+  if (!r) return say('Не знайшла цю вакансію в таблиці. Відкрий її через /list і спробуй ще раз.');
+  const old = String(r[COL.NOTES] || '').trim();
+  const upd = {
+    kind: 'updMain',
+    row_number: r.row_number,
+    [COL.NOTES]: `Відгук рекрутера (${fmtDate(today)}):\n${text}` + (old ? '\n\n---\n' + old : ''),
+  };
+  // A new letter for a rejection that was already analysed: let the AI read it again
+  if (r[COL.AI_REASON]) Object.assign(upd, { [COL.AI_REASON]: '', [COL.AI_GAPS]: '', [COL.AI_ADVICE]: '', [COL.AI_ACTION]: '' });
+  out.push({ json: upd });
+  hist(r[COL.COMPANY], r[COL.POSITION], r[COL.STAGE] || '', 'Додано відгук рекрутера (з Telegram)');
+  const stage = r[COL.STAGE] || '—';
+  const rejected = stage === 'Відмова';
+  const kb = [[{ text: '🔄 Змінити етап', callback_data: 'e:' + key }, { text: '📇 Картка', callback_data: 'c:' + key }]];
+  if (!rejected) kb.unshift([{ text: '❌ Це відмова', callback_data: `s:${key}:${STAGES.indexOf('Відмова')}` }]);
+  say(`✅ Відгук збережено в «Нотатки»: ${title(r)}\nЕтап зараз: <b>${esc(stage)}</b>` +
+    (rejected ? '\n\n🧠 AI розбере лист сьогодні о 20:00, або натисни /insights.' : '\n\nЯкщо етап змінився, обери новий:'), kb);
 }
 
 function sendInbox() {
@@ -267,6 +305,7 @@ function handleCallback(data) {
   // v: open the card as a new message; c: show it again in place
   if (type === 'v') return say(cardText(r), cardKeyboard(r, key));
   if (type === 'c') return edit(cardText(r), cardKeyboard(r, key));
+  if (type === 'f') return askFeedback(r, key);
 
   if (type === 'e') {
     const kb = [];

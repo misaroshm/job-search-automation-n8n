@@ -208,8 +208,8 @@ test('bot: a vacancy opens as a card; changing a stage writes the sheet, history
   assert.match(card.payload.text, /Pixelforge.*Project Manager Assistant/s);
   assert.match(card.payload.text, /Етап: <b>Хочу відгукнутись<\/b> \(з 06\.11\.2026\)/);
   const buttons = card.payload.reply_markup.inline_keyboard.flat();
-  assert.deepStrictEqual(buttons.map((b) => b.text), ['🔄 Змінити етап', '🚫 Неактуально', '🔗 Відкрити вакансію']);
-  assert.strictEqual(buttons[2].url, 'https://jobs.dou.ua/companies/pixelforge/vacancies/444/');
+  assert.deepStrictEqual(buttons.map((b) => b.text), ['🔄 Змінити етап', '🚫 Неактуально', '✉️ Відгук рекрутера', '🔗 Відкрити вакансію']);
+  assert.strictEqual(buttons[3].url, 'https://jobs.dou.ua/companies/pixelforge/vacancies/444/');
 
   const [, menu] = await runCode('bot/bot.js', { nodes: botNodes(callback(buttons[0].callback_data)) });
   assert.strictEqual(menu.method, 'editMessageText');
@@ -240,6 +240,43 @@ test('bot: "Неактуально" closes a vacancy without an application date
   assert.ok(!list.payload.reply_markup.inline_keyboard.some((r) => r[0].text.startsWith('Pixelforge')));
   const [stats] = await runCode('bot/bot.js', { nodes: Object.assign(botNodes(message('/stats')), { 'Вакансії: прочитати': main }) });
   assert.match(stats.payload.text, /Відгукнулась: 4/);
+});
+
+test('bot: recruiter feedback is saved from a reply to the prompt', async () => {
+  const [m] = await runCode('bot/bot.js', { nodes: botNodes(message('/list')) });
+  const byte = m.payload.reply_markup.inline_keyboard.find((r) => r[0].text.startsWith('Byte'))[0];
+  const key = byte.callback_data.split(':')[1];
+  const [, prompt] = await runCode('bot/bot.js', { nodes: botNodes(callback('f:' + key)) });
+  assert.strictEqual(prompt.method, 'sendMessage');
+  assert.strictEqual(prompt.payload.reply_markup.force_reply, true);
+  assert.match(prompt.payload.text, new RegExp('#fb:' + key));
+
+  // Telegram sends the prompt back as plain text inside reply_to_message
+  const letter = 'Дякуємо за інтерес! На жаль, ми обрали кандидата з досвідом. Деталі: https://example.com/jobs';
+  const reply = { update_id: 3, message: { message_id: 12, chat: { id: 42 }, text: letter,
+    reply_to_message: { message_id: 11, text: prompt.payload.text.replace(/<[^>]+>/g, '') } } };
+  const out = await runCode('bot/bot.js', { nodes: botNodes(reply) });
+  const upd = out.find((x) => x.kind === 'updMain');
+  assert.strictEqual(upd.row_number, 4);
+  assert.match(upd['Нотатки'], /^Відгук рекрутера \(\d{2}\.\d{2}\.\d{4}\):\nДякуємо за інтерес/);
+  assert.ok(!out.some((x) => x.kind === 'fetchPage'), 'a link inside the letter is not added as a vacancy');
+  assert.ok(out.find((x) => x.kind === 'hist'));
+  const answer = out.find((x) => x.kind === 'tg');
+  assert.match(answer.payload.text, /Відгук збережено/);
+  assert.ok(answer.payload.reply_markup.inline_keyboard.flat().some((b) => b.text === '❌ Це відмова'));
+
+  // A second letter for an already analysed rejection: old notes kept, AI columns cleared
+  const main = MAIN.map((r) => (r.row_number === 2 ? Object.assign({}, r, { 'AI: причина': 'Мало досвіду' }) : r));
+  const [all] = await runCode('bot/bot.js', { nodes: botNodes(message('/all')) });
+  const key2 = all.payload.reply_markup.inline_keyboard.find((r) => r[0].text.startsWith('Paystream'))[0].callback_data.split(':')[1];
+  const [, p2] = await runCode('bot/bot.js', { nodes: Object.assign(botNodes(callback('f:' + key2)), { 'Вакансії: прочитати': main }) });
+  const reply2 = { update_id: 4, message: { message_id: 13, chat: { id: 42 }, text: 'Другий лист',
+    reply_to_message: { message_id: 1, text: p2.payload.text.replace(/<[^>]+>/g, '') } } };
+  const out2 = await runCode('bot/bot.js', { nodes: Object.assign(botNodes(reply2), { 'Вакансії: прочитати': main }) });
+  const upd2 = out2.find((x) => x.kind === 'updMain');
+  assert.match(upd2['Нотатки'], /Другий лист\n\n---\nПривіт! Дякуємо/);
+  assert.strictEqual(upd2['AI: причина'], '');
+  assert.match(out2.find((x) => x.kind === 'tg').payload.text, /AI розбере/);
 });
 
 test('bot: long lists are split into pages of 12', async () => {
